@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.3
+
+- **图片轮次的第二处缺口**：profile 里少了 `requestImagePixelBudget` / `requestImageMaxBytes`。pi-ai 用这两个预算算每张图的请求版本（`width` / `height` / `maxBytes`），上游附件存储要求三者都是正整数；手工拼出来的 profile 不走 pi-ai 的配置 schema，拿不到 schema 的默认值，于是预算是 `undefined`、`width` 变成 `NaN`，每一轮带图请求都在存储层失败：`Image request width must be a positive integer.`。
+- 现在这两个值取 pi-ai schema 的默认（2048×2048 像素、单图 1 MiB），图片准备方式与 DSH 内置路由完全一致：大图按比例缩到像素预算内，小图不放大。
+- `scripts/smoke.mjs` 的附件存储替身改成和真实存储一样校验 target：任何一项不是正整数就抛同样的错误。之前那个「照单全收」的替身正是漏掉这个缺口的原因；现在图片轮次会断言 target 的宽高与 `maxBytes` 都为正，并且大图会落到像素预算内。
+
+## 0.4.2
+
+- **修掉图片输入**：适配层一直没有接过 DSH 的附件存储（`resolveAttachments` / `resolveImageAccess`），所以只要一轮请求里有图片，pi-ai 在拼请求之前就抛 `pi-ai image input requires the durable attachment service`。模型设置里的「图片」开关只打开了准入（`input` 与上游 `is_vl`），图片本身发不出去——这不是上游不支持，也不是设置没打开。
+- 两个钩子现在和 DSH 自带的 pi-ai 路由一样按请求惰性解析：图片以 base64 data URL 进入 `messages`，`model_config.is_vl` 跟着模型能力走，和设置页显示的完全一致。
+- `resolveImageAccess` 只服务于「给模型看的那句话」里的 normalized copy 路径；执行世界映射失败时退化成不带路径的文案，不会让整轮请求失败。
+- `scripts/smoke.mjs` 增加图片轮次：没有附件存储时必须得到 `UNSUPPORTED_CONTENT`（把这次的问题钉住），接入后必须有一份 `image_url` data URL 到上游且 `is_vl` 仍为 true。
+
 ## 0.4.0
 
 - **测试按钮**：`测连接`（只读账号接口，零消耗）、`测全部模型`（逐个测每个已开启模型）、以及每个模型行自己的 `测试`。

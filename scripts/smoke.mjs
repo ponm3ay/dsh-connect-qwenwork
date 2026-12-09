@@ -113,6 +113,114 @@ if (upstreamBody.model_config.is_reasoning !== true) throw new Error('a reasonin
 if (!(upstreamBody.parameters.max_tokens > 0)) throw new Error('the request must carry a positive output budget')
 if (upstreamHeaders !== undefined) throw new Error('unexpected header capture')
 
+// 4. An image turn must reach the shim, not die inside pi-ai.
+//
+// Admitting an image (`input: ['text', 'image']`) is not enough: pi-ai needs the
+// harness attachment store to read the bytes, so an adapter without those two
+// hooks answers every image turn with UNSUPPORTED_CONTENT — the model's vision
+// setting would then be a switch that only changes the picker.
+const PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+)
+const imageMessage = {
+  role: 'user',
+  content: [
+    { type: 'text', text: '这张图里是什么？' },
+    {
+      type: 'image',
+      attachment: {
+        attachmentId: 'sha256:' + 'a'.repeat(64),
+        mediaType: 'image/png',
+        width: 1,
+        height: 1,
+        name: 'pasted.png',
+        bytes: PNG.length,
+      },
+    },
+  ],
+}
+// Only the store's contract matters here: pi-ai asks it for already-normalized
+// request bytes and for the normalized copy's host path. The target check copies
+// the shipped store's own guard — a stub that accepts anything cannot notice a
+// route whose request-image budget is missing, which fails every real image turn
+// with "Image request width must be a positive integer."
+let requestedTarget
+const imageStore = {
+  imageHostPath: () => 'C:\\dsh-home\\attachments\\v1\\sha256-aa\\normalized.png',
+  async readImageRequest(ref, target) {
+    for (const [name, value] of [['width', target.width], ['height', target.height], ['maxBytes', target.maxBytes]]) {
+      if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`Image request ${name} must be a positive integer.`)
+    }
+    requestedTarget = target
+    return {
+      data: PNG,
+      mediaType: 'image/png',
+      bytes: PNG.length,
+      width: target.width,
+      height: target.height,
+    }
+  },
+}
+const imageTurn = async (adapter) => {
+  const call = await adapter.prepareCall('qwenwork', 'deepseek-flash')
+  const chunks = []
+  for await (const event of call.stream({
+    provider: 'qwenwork',
+    model: 'deepseek-flash',
+    messages: [imageMessage],
+    tools: [],
+    reasoningEffort: 'high',
+    signal: new AbortController().signal,
+  })) {
+    if (event.type === 'text-delta' && typeof event.text === 'string') chunks.push(event.text)
+  }
+  return chunks.join('')
+}
+
+const bare = createAdapter({ shim, catalog, providerId: 'qwenwork', displayName: '千问办公 (QwenWork)' })
+let refusal
+try {
+  await imageTurn(bare.adapter)
+} catch (error) {
+  refusal = error
+}
+console.log('image refusal without the attachment store:', refusal && refusal.code)
+if (refusal === undefined) throw new Error('an adapter with no attachment store must refuse the image turn')
+if (refusal.code !== 'UNSUPPORTED_CONTENT') throw new Error('expected UNSUPPORTED_CONTENT, got ' + refusal.code)
+if (!/durable attachment service/.test(refusal.message ?? '')) throw new Error('unexpected refusal: ' + refusal.message)
+
+upstreamBody = undefined
+const wired = createAdapter({
+  shim,
+  catalog,
+  providerId: 'qwenwork',
+  displayName: '千问办公 (QwenWork)',
+  attachments: () => imageStore,
+  // The mount's path mapping; the handle text only.
+  mapHostPath: () => 'C:\\execution\\normalized.png',
+})
+const imageText = await imageTurn(wired.adapter)
+const imageParts = upstreamBody.messages
+  .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+  .filter((part) => part.type === 'image_url')
+const handle = upstreamBody.messages
+  .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+  .find((part) => part.type === 'text' && part.text.startsWith('Image "pasted.png"'))
+console.log('image turn text:', JSON.stringify(imageText))
+console.log('image parts upstream:', imageParts.length, 'is_vl:', upstreamBody.model_config.is_vl)
+console.log('image request target:', JSON.stringify(requestedTarget))
+console.log('image handle:', JSON.stringify(handle && handle.text).slice(0, 160))
+
+if (imageText !== '你好，世界') throw new Error('the image turn did not stream: ' + JSON.stringify(imageText))
+if (upstreamBody.model_config.is_vl !== true) throw new Error('an image turn must keep the is_vl flag on')
+if (imageParts.length !== 1) throw new Error('expected exactly one image part upstream, got ' + imageParts.length)
+if (!/^data:image\/png;base64,/.test(String(imageParts[0].image_url.url))) throw new Error('the image part must carry a base64 data URL')
+if (requestedTarget === undefined) throw new Error('the store was never asked for request-image bytes')
+if (!(requestedTarget.width > 0 && requestedTarget.height > 0 && requestedTarget.maxBytes > 0)) throw new Error('the request-image target is not usable: ' + JSON.stringify(requestedTarget))
+if (handle === undefined) throw new Error('the model-facing image handle is missing')
+if (!handle.text.includes('C:\\\\execution\\\\normalized.png')) throw new Error('the handle did not name the mapped normalized copy: ' + handle.text)
+
 console.log('SMOKE OK')
 shim.close()
 rmSync(home, { recursive: true, force: true })
